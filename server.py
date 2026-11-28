@@ -35,6 +35,7 @@ SESSIONS_FILE = DATA_DIR / "sessions.json"
 INDEX_HTML = BASE_DIR / "index.html"
 
 state_lock = threading.Lock()
+active_sessions: set[str] = set()
 
 LEGACY_MEMBERSHIP = (
     "Ni deltar i ett trepartssamtal mellan Användaren, "
@@ -50,7 +51,7 @@ DEFAULT_SYSTEM_PROMPT = (
 
 
 def get_worker():
-    return importlib.reload(worker)
+    return worker
 
 
 def load_sessions() -> dict:
@@ -68,14 +69,21 @@ def load_sessions() -> dict:
         save_sessions(initial)
         return initial
     try:
-        return json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        loaded = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("Invalid sessions structure")
+        return loaded
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Samtalshistoriken kunde inte läsas; sparad data har inte skrivits över.") from exc
 
 
 def save_sessions(sessions: dict) -> None:
+    SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = SESSIONS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sessions, ensure_ascii=False, indent=2), encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(sessions, handle, ensure_ascii=False, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
     tmp.replace(SESSIONS_FILE)
 
 
@@ -229,6 +237,8 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(content)
             return
@@ -238,8 +248,12 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sessions":
-            with state_lock:
-                sessions = load_sessions()
+            try:
+                with state_lock:
+                    sessions = load_sessions()
+            except RuntimeError as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             self._send_json(200, {"sessions": sessions})
             return
 
@@ -281,90 +295,124 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self._send_json(411, {"error": "Content-Length krävs."})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
+            self.close_connection = True
             self._send_json(400, {"error": "Ogiltig Content-Length."})
             return
         if length < 0:
+            self.close_connection = True
             self._send_json(400, {"error": "Ogiltig Content-Length."})
             return
-        if length > 72 * 1024 * 1024:
+        if length > 55 * 1024 * 1024:
             self.close_connection = True
             self._send_json(413, {"error": "Filerna är för stora."})
             return
         body_raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
             body = json.loads(body_raw.decode("utf-8"))
-        except Exception:
-            body = {}
+        except (UnicodeDecodeError, ValueError):
+            self._send_json(400, {"error": "Ogiltig JSON i begäran."})
+            return
         if not isinstance(body, dict):
-            body = {}
-
-        if path == "/api/session/new":
-            with state_lock:
-                sessions = load_sessions()
-                sid = str(uuid.uuid4())[:8]
-                num = len(sessions) + 1
-                sessions[sid] = {
-                    "id": sid,
-                    "title": body.get("title") or f"Trepartssamtal #{num}",
-                    "created_at": time.time(),
-                    "system_prompt": body.get("system_prompt") or DEFAULT_SYSTEM_PROMPT,
-                    "messages": [],
-                }
-                save_sessions(sessions)
-            self._send_json(200, {"session": sessions[sid]})
+            self._send_json(400, {"error": "Begäran måste vara ett JSON-objekt."})
             return
 
-        if path == "/api/session/participants":
-            try:
-                extras = participants.validate_extra(body.get("participants"))
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            with state_lock:
-                sessions = load_sessions()
-                sid = body.get("session_id")
-                if sid not in sessions:
-                    self._send_json(404, {"error": "Samtalet finns inte."})
+        try:
+            if path == "/api/session/new":
+                raw_title = body.get("title")
+                raw_sys = body.get("system_prompt")
+                if raw_title is not None and (not isinstance(raw_title, str) or len(raw_title) > 200):
+                    self._send_json(400, {"error": "Ogiltig samtalstitel."})
                     return
-                sessions[sid]["participants"] = extras
-                save_sessions(sessions)
-                updated = sessions[sid]
-            self._send_json(200, {"session": updated})
-            return
-
-        if path == "/api/session/clear":
-            sid = body.get("session_id", "default")
-            with state_lock:
-                sessions = load_sessions()
-                if sid in sessions:
-                    sessions[sid]["messages"] = []
+                if raw_sys is not None and (not isinstance(raw_sys, str) or len(raw_sys) > 20000):
+                    self._send_json(400, {"error": "Ogiltig systeminstruktion."})
+                    return
+                with state_lock:
+                    sessions = load_sessions()
+                    sid = str(uuid.uuid4())[:8]
+                    num = len(sessions) + 1
+                    sessions[sid] = {
+                        "id": sid,
+                        "title": raw_title or f"Trepartssamtal #{num}",
+                        "created_at": time.time(),
+                        "system_prompt": raw_sys or DEFAULT_SYSTEM_PROMPT,
+                        "messages": [],
+                    }
                     save_sessions(sessions)
-            self._send_json(200, {"ok": True})
-            return
+                self._send_json(200, {"session": sessions[sid]})
+                return
 
-        if path == "/api/session/system":
-            sid = body.get("session_id", "default")
-            sys_prompt = body.get("system_prompt", "")
-            with state_lock:
-                sessions = load_sessions()
-                if sid in sessions:
-                    sessions[sid]["system_prompt"] = sys_prompt
+            if path == "/api/session/participants":
+                sid = body.get("session_id")
+                if not isinstance(sid, str):
+                    self._send_json(400, {"error": "Ogiltigt samtals-ID."})
+                    return
+                try:
+                    extras = participants.validate_extra(body.get("participants"))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                with state_lock:
+                    sessions = load_sessions()
+                    if sid not in sessions:
+                        self._send_json(404, {"error": "Samtalet finns inte."})
+                        return
+                    sessions[sid]["participants"] = extras
                     save_sessions(sessions)
-            self._send_json(200, {"ok": True})
-            return
+                    updated = sessions[sid]
+                self._send_json(200, {"session": updated})
+                return
 
-        if path == "/api/chat/stream":
-            self._handle_stream_chat(body)
-            return
+            if path == "/api/session/clear":
+                sid = body.get("session_id", "default")
+                if not isinstance(sid, str):
+                    self._send_json(400, {"error": "Ogiltigt samtals-ID."})
+                    return
+                with state_lock:
+                    if sid in active_sessions:
+                        self._send_json(409, {"error": "Samtalet har en pågående svarstur. Vänta tills den är klar."})
+                        return
+                    sessions = load_sessions()
+                    if sid in sessions:
+                        sessions[sid]["messages"] = []
+                        save_sessions(sessions)
+                        image_attachments.cleanup_unused(sessions, DATA_DIR / "images")
+                self._send_json(200, {"ok": True})
+                return
 
-        if path in ("/v1/chat/completions", "/chat/completions"):
-            self._handle_openai_completions(body)
-            return
+            if path == "/api/session/system":
+                sid = body.get("session_id", "default")
+                sys_prompt = body.get("system_prompt", "")
+                if not isinstance(sid, str) or not isinstance(sys_prompt, str) or len(sys_prompt) > 20000:
+                    self._send_json(400, {"error": "Ogiltig systeminstruktion eller samtals-ID."})
+                    return
+                with state_lock:
+                    sessions = load_sessions()
+                    if sid in sessions:
+                        sessions[sid]["system_prompt"] = sys_prompt
+                        save_sessions(sessions)
+                self._send_json(200, {"ok": True})
+                return
 
-        self._send_json(404, {"error": "Not found"})
+            if path == "/api/chat/stream":
+                self._handle_stream_chat(body)
+                return
+
+            if path in ("/v1/chat/completions", "/chat/completions"):
+                self._handle_openai_completions(body)
+                return
+
+            self._send_json(404, {"error": "Not found"})
+        except RuntimeError as exc:
+            self._send_json(500, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"error": f"Serverfel: {exc}"})
 
     def _send_sse(self, event: str, data: dict):
         payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -374,8 +422,12 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
     def _handle_stream_chat(self, body: dict):
         w = get_worker()
         sid = body.get("session_id", "default")
-        user_text = (body.get("message") or "").strip()
+        raw_message = body.get("message", "")
         mode = body.get("mode", "both_agy_first")
+        if not isinstance(sid, str) or (raw_message is not None and not isinstance(raw_message, str)) or not isinstance(mode, str):
+            self._send_json(400, {"error": "Ogiltiga fält i meddelandebegäran."})
+            return
+        user_text = (raw_message or "").strip()
         is_followup = bool(body.get("is_followup", False))
         judge_mode = "judge" in body
         if judge_mode:
@@ -388,13 +440,18 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
 
+        if not is_followup and not user_text and not files:
+            self._send_json(400, {"error": "Skriv ett meddelande eller bifoga en fil."})
+            return
+
         with state_lock:
             sessions = load_sessions()
-            if not sessions:
-                self._send_json(500, {"error": "Samtalshistoriken kunde inte läsas."})
-                return
             if sid not in sessions:
-                sid = next(iter(sessions.keys()))
+                self._send_json(404, {"error": "Samtalet finns inte."})
+                return
+            if sid in active_sessions:
+                self._send_json(409, {"error": "Samtalet har redan en pågående svarstur."})
+                return
             session = sessions[sid]
             raw_models = body.get("models")
             models_map = raw_models if isinstance(raw_models, dict) else {}
@@ -440,84 +497,92 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
                     "timestamp": time.time(),
                 }
                 session["messages"].append(user_msg)
-                if len(session["messages"]) == 1 and session["title"].startswith("Trepartssamtal"):
+                if len(session["messages"]) == 1 and isinstance(session.get("title"), str) and session["title"].startswith("Trepartssamtal"):
                     session["title"] = user_text[:36] + ("…" if len(user_text) > 36 else "")
                 save_sessions(sessions)
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
+            active_sessions.add(sid)
 
         try:
-            for participant in order:
-                speaker = participant["id"]
-                msg_id = str(uuid.uuid4())[:8]
-                self._send_sse("speaker_start", {"speaker": speaker, "sender": speaker, "id": msg_id, "name": participant["name"], "model": participant["model"]})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
 
-                with state_lock:
-                    sessions = load_sessions()
-                    curr_session = sessions[sid]
-                    image_paths = image_attachments.paths(curr_session["messages"], DATA_DIR / "images")
-                    prompt = build_agent_prompt(
-                        speaker,
-                        curr_session["messages"],
-                        curr_session.get("system_prompt", ""),
-                        is_followup_round=is_followup,
-                        roster=roster,
-                        judge=judge_mode,
-                    )
-
-                def on_chunk(chunk_text: str, sp=speaker, mid=msg_id):
-                    self._send_sse(
-                        "speaker_chunk",
-                        {"speaker": sp, "id": mid, "chunk": chunk_text},
-                    )
-
-                t0 = time.time()
-                if body.get("client") == "android" or session.get("participants") or image_paths or judge_mode:
-                    if image_paths:
-                        reply = mobile_api.reply(participant["provider"], prompt, participant["model"], on_chunk, image_paths=image_paths)
-                    else:
-                        reply = mobile_api.reply(participant["provider"], prompt, participant["model"], on_chunk)
-                elif speaker == "antigravity":
-                    reply = w.call_antigravity(prompt, on_chunk=on_chunk)
-                else:
-                    reply = w.call_chatgpt(prompt, on_chunk=on_chunk)
-                elapsed = round(time.time() - t0, 1)
-
-                msg_obj = {
-                    "id": msg_id,
-                    "sender": speaker,
-                    "content": reply,
-                    "model": participant["model"],
-                    "name": participant["name"],
-                    "provider": participant["provider"],
-                    "assessment": judge_mode,
-                    "elapsed": elapsed,
-                    "timestamp": time.time(),
-                }
-                with state_lock:
-                    sessions = load_sessions()
-                    sessions[sid]["messages"].append(msg_obj)
-                    save_sessions(sessions)
-
-                self._send_sse("speaker_done", msg_obj)
-
-            self._send_sse("turn_complete", {"ok": True})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as exc:
             try:
-                self._send_sse("error", {"error": str(exc)})
-            except Exception:
+                for participant in order:
+                    speaker = participant["id"]
+                    msg_id = str(uuid.uuid4())[:8]
+                    self._send_sse("speaker_start", {"speaker": speaker, "sender": speaker, "id": msg_id, "name": participant["name"], "model": participant["model"]})
+
+                    with state_lock:
+                        sessions = load_sessions()
+                        curr_session = sessions[sid]
+                        image_paths = image_attachments.paths(curr_session["messages"], DATA_DIR / "images")
+                        prompt = build_agent_prompt(
+                            speaker,
+                            curr_session["messages"],
+                            curr_session.get("system_prompt", ""),
+                            is_followup_round=is_followup,
+                            roster=roster,
+                            judge=judge_mode,
+                        )
+
+                    def on_chunk(chunk_text: str, sp=speaker, mid=msg_id):
+                        self._send_sse(
+                            "speaker_chunk",
+                            {"speaker": sp, "id": mid, "chunk": chunk_text},
+                        )
+
+                    t0 = time.time()
+                    if body.get("client") == "android" or session.get("participants") or image_paths or judge_mode:
+                        if image_paths:
+                            reply = mobile_api.reply(participant["provider"], prompt, participant["model"], on_chunk, image_paths=image_paths)
+                        else:
+                            reply = mobile_api.reply(participant["provider"], prompt, participant["model"], on_chunk)
+                    elif speaker == "antigravity":
+                        reply = w.call_antigravity(prompt, on_chunk=on_chunk)
+                    else:
+                        reply = w.call_chatgpt(prompt, on_chunk=on_chunk)
+                    elapsed = round(time.time() - t0, 1)
+
+                    msg_obj = {
+                        "id": msg_id,
+                        "sender": speaker,
+                        "content": reply,
+                        "model": participant["model"],
+                        "name": participant["name"],
+                        "provider": participant["provider"],
+                        "assessment": judge_mode,
+                        "elapsed": elapsed,
+                        "timestamp": time.time(),
+                    }
+                    with state_lock:
+                        sessions = load_sessions()
+                        sessions[sid]["messages"].append(msg_obj)
+                        save_sessions(sessions)
+
+                    self._send_sse("speaker_done", msg_obj)
+
+                self._send_sse("turn_complete", {"ok": True})
+            except (BrokenPipeError, ConnectionResetError):
                 pass
+            except Exception as exc:
+                try:
+                    self._send_sse("error", {"error": str(exc)})
+                except Exception:
+                    pass
+        finally:
+            with state_lock:
+                active_sessions.discard(sid)
 
     def _handle_openai_completions(self, body: dict):
         w = get_worker()
         model = body.get("model", "trepart-rundabord")
         raw_messages = body.get("messages", [])
+        if not isinstance(model, str) or not isinstance(raw_messages, list):
+            self._send_json(400, {"error": "Ogiltiga fält i chat/completions."})
+            return
         stream = bool(body.get("stream", False))
 
         history = []
@@ -526,10 +591,15 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
             "Svara på svenska."
         )
         for m in raw_messages:
+            if not isinstance(m, dict):
+                self._send_json(400, {"error": "Ogiltigt meddelandeformat."})
+                return
             role = m.get("role", "user")
-            content = m.get("content", "")
+            content = m.get("content") or ""
             if isinstance(content, list):
-                content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+                content = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+            elif not isinstance(content, str):
+                content = ""
             if role == "system":
                 sys_prompt = content
             elif role == "user":
@@ -537,19 +607,23 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
             elif role == "assistant":
                 history.append({"sender": "assistant", "content": content})
 
-        if model == "antigravity":
-            prompt = build_agent_prompt("antigravity", history, sys_prompt)
-            reply = w.call_antigravity(prompt)
-        elif model == "chatgpt-codex":
-            prompt = build_agent_prompt("chatgpt", history, sys_prompt)
-            reply = w.call_chatgpt(prompt)
-        else:
-            p1 = build_agent_prompt("antigravity", history, sys_prompt)
-            r1 = w.call_antigravity(p1)
-            history.append({"sender": "antigravity", "content": r1})
-            p2 = build_agent_prompt("chatgpt", history, sys_prompt)
-            r2 = w.call_chatgpt(p2)
-            reply = f"### 🌌 Antigravity\n{r1}\n\n---\n\n### 🤖 ChatGPT\n{r2}"
+        try:
+            if model == "antigravity":
+                prompt = build_agent_prompt("antigravity", history, sys_prompt)
+                reply = w.call_antigravity(prompt)
+            elif model == "chatgpt-codex":
+                prompt = build_agent_prompt("chatgpt", history, sys_prompt)
+                reply = w.call_chatgpt(prompt)
+            else:
+                p1 = build_agent_prompt("antigravity", history, sys_prompt)
+                r1 = w.call_antigravity(p1)
+                history.append({"sender": "antigravity", "content": r1})
+                p2 = build_agent_prompt("chatgpt", history, sys_prompt)
+                r2 = w.call_chatgpt(p2)
+                reply = f"### 🌌 Antigravity\n{r1}\n\n---\n\n### 🤖 ChatGPT\n{r2}"
+        except (RuntimeError, ValueError) as exc:
+            self._send_json(502, {"error": str(exc)})
+            return
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())

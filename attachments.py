@@ -5,6 +5,7 @@ import io
 import subprocess
 import tempfile
 import zipfile
+import zlib
 import image_attachments
 from pathlib import Path
 from xml.etree import ElementTree
@@ -70,7 +71,7 @@ def extract(items):
                     document = ElementTree.fromstring(archive.read(info))
                     ns = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
                     text = '\n'.join(''.join(p.itertext()) for p in document.iter(ns + 'p'))
-            except (zipfile.BadZipFile, KeyError, ElementTree.ParseError, RuntimeError):
+            except (zipfile.BadZipFile, KeyError, ElementTree.ParseError, RuntimeError, zlib.error, NotImplementedError, EOFError, OSError):
                 raise ValueError(f'{name}: Word-filen kunde inte läsas.')
         else:
             raise ValueError(f'{name}: välj text, PDF, Word (.docx) eller en bild (PNG, JPG, WebP).')
