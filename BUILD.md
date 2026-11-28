@@ -79,3 +79,5 @@ The current app sends original images to each model turn. If screenshots only co
 - Ten screenshots can be attached, then inspected with the recipient's selected image-capable model.
 - Verify model routing, image delivery, provider failure handling, and selected models using the recipient's own setup. Record which checks used real model calls.
 - Inspect the final shareable folder: include source and documentation only; exclude `data/`, build output, images, logs, credentials, and signing keys.
+
+When using the private HTTPS proxy described above, configure `TREPART_PUBLIC_ORIGIN` with its exact HTTPS origin (no trailing slash) and preserve its Host header. See [browser access protection](docs/browser-access.md). Unknown hosts and foreign browser origins are intentionally rejected; do not restore permissive CORS to work around a proxy configuration error.

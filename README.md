@@ -41,3 +41,7 @@ The debug APK is generated at `android/out/Trepart-debug.apk`. Connect a phone o
 ## Connect your own providers
 
 Implement `models()` and `reply(provider, prompt, model, on_chunk, image_paths=None)` in `provider_adapter.py`. See [BUILD.md](BUILD.md) for the full adapter contract, Android build steps, private network setup (e.g., Tailscale Serve), and acceptance checklist.
+
+## Local access protection
+
+The server rejects foreign browser origins and unknown Host headers before processing requests. Local web and native clients remain supported. For a private HTTPS reverse proxy, set `TREPART_PUBLIC_ORIGIN` to its exact HTTPS origin and preserve Host. This is not user authentication: keep the server on loopback and restrict remote access through your private proxy. See [the security fix and regression tests](docs/browser-access.md) for the threat model and setup details.

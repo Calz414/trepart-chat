@@ -174,6 +174,37 @@ def build_agent_prompt(
 class TrepartRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # Check before routing or reading bodies: rejecting CORS alone does not
+        # stop a cross-origin form POST from causing side effects.
+        port = self.server.server_port
+        allowed = {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}
+        public = os.environ.get("TREPART_PUBLIC_ORIGIN", "").strip()
+        if public:
+            try:
+                parsed = urlparse(public)
+                valid_port = parsed.port is None or 1 <= parsed.port <= 65535
+                if (parsed.scheme == "https" and parsed.hostname and valid_port and not parsed.username
+                        and not parsed.password and not parsed.path and not parsed.query and not parsed.fragment):
+                    allowed.add(public)
+            except ValueError:
+                pass  # Malformed configuration must not disable localhost or grant access.
+        hosts = {urlparse(origin).netloc for origin in allowed}
+        host_values = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        fetch_site = self.headers.get("Sec-Fetch-Site", "")
+        permitted = (len(host_values) == 1 and host_values[0] in hosts
+                     and len(origins) <= 1 and fetch_site not in ("cross-site", "same-site"))
+        if origins:
+            permitted = permitted and origins[0] in allowed and urlparse(origins[0]).netloc == host_values[0]
+        if not permitted:
+            self.close_connection = True
+            self._send_json(403, {"error": "Request origin or host is not allowed."})
+            return False
+        return True
+
     def log_message(self, fmt, *args):
         print(f"[trepart] {self.address_string()} - {fmt % args}", flush=True)
 
@@ -182,17 +213,11 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.end_headers()
         self.wfile.write(raw)
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.end_headers()
 
     def do_GET(self):
@@ -423,7 +448,6 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
         try:
@@ -552,7 +576,6 @@ class TrepartRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             chunk_data = {
                 "id": completion_id,
