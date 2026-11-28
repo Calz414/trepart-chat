@@ -1,0 +1,18 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system tools for PDF and image tests
+        run: sudo apt-get update && sudo apt-get install -y imagemagick poppler-utils
+      - name: Run unit tests
+        run: python3 -B -m unittest discover -v

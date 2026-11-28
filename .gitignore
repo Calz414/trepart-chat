@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+data/
+android/out/
+*.apk
+*.idsig
+*.p12
+*.jks
+*.keystore
+.env
+.env.*
+!.env.example
+local.properties
+*.log
